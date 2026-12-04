@@ -9,12 +9,16 @@ from usr.plugins.mech_calendar.helpers.store import (
 from usr.plugins.mech_calendar.helpers import sync
 from usr.plugins.mech_calendar.helpers.rrule_expand import expand_occurrences
 from usr.plugins.mech_calendar.helpers.google_map import MappingStore
+from usr.plugins.mech_calendar.api.google_sync import _make_client
+from usr.plugins.mech_calendar.api.google_sync import _make_store
 
 
 _store: EventStore | None = None
 
 
+
 PUSH_CALENDAR_ID = 'primary'
+HOLIDAY_IDS = ('en.usa#holiday@group.v.calendar.google.com',)
 
 
 def _google_token():
@@ -22,41 +26,71 @@ def _google_token():
     return google_auth.load_token()
 
 
-def _engine_call(op, *args):
+
+
+
+
+
+
+def _engine_call(op, calendar_id, *args):
     """Run one push operation through the Google sync engine. Never raises."""
     try:
-        from usr.plugins.mech_calendar.api.google_sync import _make_client
+        _, mapping = _make_store()
         from usr.plugins.mech_calendar.helpers import google_sync
-        from usr.plugins.mech_calendar.helpers.google_map import MappingStore
         engine = google_sync.GoogleSyncEngine(
             store=_get_store(), client=_make_client(_google_token()),
-            mapping=MappingStore())
-        return getattr(engine, op)(PUSH_CALENDAR_ID, *args)
+            mapping=mapping)
+        return getattr(engine, op)(calendar_id, *args)
     except Exception as exc:
         return {'pushed': 0, 'conflicts': 0, 'errors': [str(exc)]}
 
 
+def _get_write_calendar_id():
+    """Return the explicitly configured write target, or None for local-only."""
+    _, mapping = _make_store()
+    return mapping.get_write_calendar()
+
+
 def _push_create(date_str, event):
-    return _engine_call('push_create', date_str, event)
+    write_cal = _get_write_calendar_id()
+    if not write_cal:
+        return {'pushed': 0, 'conflicts': 0, 'errors': []}
+    return _engine_call('push_create', write_cal, date_str, event)
 
 
 def _push_update(date_str, event):
-    record = MappingStore().get(event.get('id')) if event.get('id') else None
-    if record and record.get('calendar_id') != PUSH_CALENDAR_ID:
-        return {'pushed': 0, 'conflicts': 0, 'errors': []}  # Holidays are read-only.
-    return _engine_call('push_update', date_str, event)
+    _, mapping = _make_store()
+    record = mapping.get(event.get('id')) if event.get('id') else None
+    if record:
+        # Existing mapping: use its calendar, not the write target
+        # Read-only guard: never write to Holidays calendars
+        if record.get('calendar_id') in HOLIDAY_IDS:
+            return {'pushed': 0, 'conflicts': 0, 'errors': []}
+        return _engine_call('push_update', record['calendar_id'], date_str, event)
+    # Unmapped: fall back to create with write target
+    write_cal = _get_write_calendar_id()
+    if not write_cal:
+        return {'pushed': 0, 'conflicts': 0, 'errors': []}
+    # Read-only guard: never write to Holidays calendars
+    if write_cal in HOLIDAY_IDS:
+        return {'pushed': 0, 'conflicts': 0, 'errors': []}
+    return _engine_call('push_update', write_cal, date_str, event)
 
 
 def _push_delete(evt_id):
-    record = MappingStore().get(evt_id)
-    if record and record.get('calendar_id') != PUSH_CALENDAR_ID:
-        return {'pushed': 0, 'conflicts': 0, 'errors': []}  # Holidays are read-only.
-    return _engine_call('push_delete', evt_id)
+    _, mapping = _make_store()
+    record = mapping.get(evt_id)
+    if record:
+        # Read-only guard: never write to Holidays calendars
+        if record.get('calendar_id') in HOLIDAY_IDS:
+            return {'pushed': 0, 'conflicts': 0, 'errors': []}
+        return _engine_call('push_delete', record['calendar_id'], evt_id)
+    return {'pushed': 0, 'conflicts': 0, 'errors': []}
 
 
 def _push_deleted_events(events):
     """Push local deletions to Primary, never to read-only Holidays."""
-    mapping = MappingStore()
+    _, mapping = _make_store()
     report = {'pushed': 0, 'conflicts': 0, 'errors': []}
     for event in events or []:
         event_id = event.get('id')
@@ -85,9 +119,7 @@ def _merge_push(report, push):
 
 def _push_replace_changes(old_events, new_events):
     """Push primary-calendar changes made through the UI bulk-save path."""
-    from usr.plugins.mech_calendar.helpers.google_map import MappingStore
-
-    mapping = MappingStore()
+    _, mapping = _make_store()
     old_by_id = {
         event.get('id'): (date_str, event)
         for date_str, day in (old_events or {}).items()

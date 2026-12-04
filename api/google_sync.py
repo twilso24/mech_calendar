@@ -16,6 +16,7 @@ from flask import Request
 from helpers.api import ApiHandler, Input, Output
 
 from usr.plugins.mech_calendar.helpers import google_auth as auth
+from usr.plugins.mech_calendar.helpers import google_outcomes as outcomes
 from usr.plugins.mech_calendar.helpers import google_sync as sync_mod
 from usr.plugins.mech_calendar.helpers import sync as handoff_sync
 from usr.plugins.mech_calendar.helpers.google_map import MappingStore
@@ -167,6 +168,7 @@ def _client_credentials_from_secrets():
     return None, None
 
 _last_error = ''
+
 _oauth_flow = None  # in-progress Flow between connect and callback
 _oauth_state = None  # state issued with that Flow; verified by the callback route
 _oauth_expires_at = None  # monotonic deadline for the pending flow
@@ -219,7 +221,9 @@ def _calendar_metadata(client):
     """
     try:
         calendars = client.list_calendars()
-    except Exception:
+    except Exception as exc:
+        if outcomes.refresh_failure(exc):
+            raise
         return {}
     if not isinstance(calendars, list):
         return {}
@@ -259,22 +263,37 @@ def _sync_calendar_ids(client, calendar_metadata=None):
     return selected or ['primary']
 
 
-def _is_refresh_error(exc):
-    """Detect google.auth RefreshError, including wrapped exceptions."""
+async def _run_pull(token, requested_calendar=None):
+    """Pull selected calendars and publish an account-scoped outcome."""
+    global _last_calendar_ids
+    run = outcomes.PullRun(token)
     try:
-        from google.auth.exceptions import RefreshError
-    except Exception:
-        RefreshError = None
-    current = exc
-    seen = set()
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        if RefreshError is not None and isinstance(current, RefreshError):
-            return True
-        if type(current).__name__ == 'RefreshError':
-            return True
-        current = getattr(current, '__cause__', None) or getattr(current, '__context__', None)
-    return False
+        client = _make_client(token)
+        metadata = _calendar_metadata(client)
+        if requested_calendar:
+            if metadata:
+                _last_calendar_ids = list(metadata)
+            if _last_calendar_ids and requested_calendar not in _last_calendar_ids:
+                return {'ok': False, 'error': 'calendar id is not in the latest calendar list'}
+        store, mapping = _make_store()
+        engine = sync_mod.GoogleSyncEngine(
+            store=store, client=client, mapping=mapping, calendar_metadata=metadata,
+        )
+        selected = requested_calendar or token.get('calendar_id')
+        ids = [selected] if selected else _sync_calendar_ids(client, calendar_metadata=metadata)
+        pending = {rec['calendar_id'] for rec in mapping.get_mappings().values()
+                   if rec.get('pending_conflict')}
+        for calendar_id in dict.fromkeys([*ids, *sorted(pending)]):
+            try:
+                report = engine.import_calendar(calendar_id)
+                await handoff_sync.sync_after_change(store=store)
+                run.record(calendar_id, report)
+            except Exception as exc:
+                if run.fail(exc, calendar_id):
+                    break
+    except Exception as exc:
+        run.fail(exc)
+    return run.finish()
 
 
 def _make_client(token):
@@ -295,6 +314,7 @@ def _make_client(token):
 def _make_store():
     """Shared event store (same instance the calendar API uses) and sidecar map."""
     from usr.plugins.mech_calendar.api.events import _get_store
+    from usr.plugins.mech_calendar.helpers.google_map import MappingStore
     return _get_store(), MappingStore()
 
 
@@ -344,7 +364,9 @@ class GoogleSyncApi(ApiHandler):
             token = auth.load_token()
             status = auth.public_status(token)
             cid, csec = _client_credentials_from_secrets()
-            return {'ok': True, 'last_error': _sanitize_error(_last_error),
+            last_sync = outcomes.snapshot(token)
+            return {'ok': True, 'last_error': last_sync['error'] or _sanitize_error(_last_error),
+                    'last_sync': last_sync,
                     'credentials_available': bool(cid and csec),
                     **status}
 
@@ -478,11 +500,12 @@ class GoogleSyncApi(ApiHandler):
             try:
                 items = _make_client(token).list_calendars()
             except Exception as exc:
-                if _is_refresh_error(exc):
-                    auth.clear_token()
-                    _last_error = 'reconnect required: token refresh failed'
-                    return {'ok': False, 'error': 'reconnect required'}
-                _last_error = 'sync failed: ' + type(exc).__name__
+                if outcomes.refresh_failure(exc) == 'invalid_grant':
+                    run = outcomes.PullRun(token)
+                    run.fail(exc)
+                    result = run.finish()
+                    if result['outcome'] == 'reconnect_required':
+                        return {'ok': False, 'error': 'reconnect required'}
                 return {'ok': False, 'error': 'could not list calendars'}
             calendars = []
             for item in items or []:
@@ -506,65 +529,49 @@ class GoogleSyncApi(ApiHandler):
             auth.save_token(token)
             return {'ok': True, 'calendar_id': calendar_id}
 
+        if action == 'set_import_calendar':
+            calendar_id = str(input.get('calendar_id') or '').strip()
+            if not calendar_id or calendar_id not in _last_calendar_ids:
+                return {'ok': False, 'error': 'calendar id is not in the latest calendar list'}
+            token = auth.load_token()
+            if not token or not token.get('refresh_token'):
+                return {'ok': False, 'error': 'not connected'}
+            _, mapping = _make_store()
+            mapping.set_import_calendar(calendar_id)
+            return {'ok': True, 'import_calendar': calendar_id}
+
+        if action == 'set_write_calendar':
+            calendar_id = str(input.get('calendar_id') or '').strip()
+            if not calendar_id:
+                # Empty clears the target (local-only mode)
+                token = auth.load_token()
+                if not token or not token.get('refresh_token'):
+                    return {'ok': False, 'error': 'not connected'}
+                _, mapping = _make_store()
+                mapping.set_write_calendar('')
+                return {'ok': True, 'write_calendar': None}
+            if calendar_id not in _last_calendar_ids:
+                return {'ok': False, 'error': 'unknown calendar'}
+            token = auth.load_token()
+            if not token or not token.get('refresh_token'):
+                return {'ok': False, 'error': 'not connected'}
+            _, mapping = _make_store()
+            mapping.set_write_calendar(calendar_id)
+            return {'ok': True, 'write_calendar': calendar_id}
+
         if action == 'disconnect':
             auth.clear_token()
+            outcomes.clear_status()
+            _last_error = ''
             return {'ok': True, 'connected': False}
 
         if action == 'sync':
             token = auth.load_token()
             if not token or not token.get('refresh_token'):
                 return {'ok': False, 'error': 'not connected'}
-            requested_calendar = input.get('calendar_id')
-            try:
-                client = _make_client(token)
-                if requested_calendar:
-                    # Validate against a fresh discovery for this request;
-                    # never trust a stale module-global from a prior request.
-                    discovered = []
-                    try:
-                        items = client.list_calendars() if callable(getattr(client, 'list_calendars', None)) else []
-                        discovered = [i['id'] for i in (items or []) if isinstance(i, dict) and i.get('id')]
-                    except Exception:
-                        discovered = []
-                    if discovered:
-                        _last_calendar_ids = discovered
-                    known_ids = discovered or list(_last_calendar_ids or [])
-                    if known_ids and requested_calendar not in known_ids:
-                        return {'ok': False, 'error': 'calendar id is not in the latest calendar list'}
-                store, mapping = _make_store()
-                calendar_metadata = _calendar_metadata(client)
-                engine = sync_mod.GoogleSyncEngine(
-                    store=store,
-                    client=client,
-                    mapping=mapping,
-                    calendar_metadata=calendar_metadata,
-                )
-                stored_calendar = token.get('calendar_id')
-                if requested_calendar:
-                    calendar_ids = [requested_calendar]
-                elif stored_calendar:
-                    calendar_ids = [stored_calendar]
-                else:
-                    calendar_ids = _sync_calendar_ids(
-                        client, calendar_metadata=calendar_metadata)
-                reports = []
-                for calendar_id in calendar_ids:
-                    pass  # keep the stored token; Google 410 triggers a full resync
-                    reports.append({
-                        'calendar_id': calendar_id,
-                        'report': engine.import_calendar(calendar_id),
-                    })
-                    await handoff_sync.sync_after_change(store=store)
-            except Exception as exc:
-                if _is_refresh_error(exc):
-                    auth.clear_token()
-                    _last_error = 'reconnect required: token refresh failed'
-                    return {'ok': False, 'error': 'reconnect required'}
-                _last_error = 'sync failed: ' + type(exc).__name__
-                return {'ok': False, 'error': _sanitize_error(_last_error)}
-            _last_error = ''
-            if requested_calendar:
-                return {'ok': True, 'report': reports[0]['report']}
-            return {'ok': True, 'reports': reports, 'report': reports[0]['report'] if reports else {}}
+            result = await _run_pull(token, input.get('calendar_id'))
+            if result.get('outcome') == 'success':
+                _last_error = ''
+            return result
 
         return {'ok': False, 'error': f'unknown action: {action}'}

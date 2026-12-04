@@ -76,9 +76,12 @@ class GoogleCalendarClient:
                 page_kwargs['pageToken'] = next_page
             result = self._run(
                 lambda: self.service.events().list(**page_kwargs).execute())
-            items.extend(result.get('items', []) or [])
+            if not isinstance(result, dict) or not isinstance(result.get('items'), list):
+                raise ValueError('invalid Google events page')
+            items.extend(result['items'])
             next_page = result.get('nextPageToken')
-            next_sync = result.get('nextSyncToken') or next_sync
+            # Google supplies the usable delta cursor on the final page.
+            next_sync = result.get('nextSyncToken')
             if not next_page:
                 break
         return {'items': items, 'nextSyncToken': next_sync}
@@ -88,10 +91,15 @@ class GoogleCalendarClient:
             lambda: self.service.events().insert(calendarId=calendar_id, body=body).execute())
 
     def patch_event(self, calendar_id, event_id, body, etag=None):
-        headers = {'If-Match': etag} if etag else {}
-        return self._run(lambda: self.service.events().patch(
-            calendarId=calendar_id, eventId=event_id, body=body,
-            headers=headers).execute())
+        def patch():
+            # ``headers`` is not a discovery-method keyword; the installed SDK
+            # rejects it. Attach the precondition to the request it creates.
+            request = self.service.events().patch(
+                calendarId=calendar_id, eventId=event_id, body=body)
+            if etag:
+                request.headers['If-Match'] = etag
+            return request.execute()
+        return self._run(patch)
 
     def delete_event(self, calendar_id, event_id):
         return self._run(lambda: self.service.events().delete(

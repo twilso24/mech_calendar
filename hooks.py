@@ -41,56 +41,17 @@ def _run_poller():
     """Background loop: poll Google every POLL_INTERVAL_SECONDS when connected."""
     while not _poll_stop.is_set():
         try:
-            from usr.plugins.mech_calendar.api.events import _google_token
-            from usr.plugins.mech_calendar.helpers import google_sync as gsync
-            from usr.plugins.mech_calendar.helpers.google_map import MappingStore
-            from usr.plugins.mech_calendar.helpers.google_poller import poll_calendars
-            from usr.plugins.mech_calendar.api.google_sync import _make_client, _sync_calendar_ids, _calendar_metadata
-            from usr.plugins.mech_calendar.helpers.store import EventStore
+            if not google_poller.is_paused():
+                from usr.plugins.mech_calendar.api.events import _google_token
+                from usr.plugins.mech_calendar.api.google_sync import _run_pull
 
-            token = _google_token()
-            if token and token.get('refresh_token') and not google_poller.is_paused():
-                client = _make_client(token)
-                calendar_metadata = _calendar_metadata(client)
-                def _sync(calendar_id):
-                    store = EventStore()
-                    mapping = MappingStore()
-                    engine = gsync.GoogleSyncEngine(
-                        store=store, client=client, mapping=mapping,
-                        calendar_metadata=calendar_metadata)
-                    engine.import_calendar(calendar_id)
-                    # Reconcile handoffs after every background import so
-                    # locally set Google-origin handoffs arm, edits update,
-                    # and remote deletions remove stale tasks. sync_after_change
-                    # never raises into the poller.
-                    try:
-                        asyncio.run(sync.sync_after_change(store=store))
-                    except RuntimeError:
-                        # Running loop in this thread: schedule instead of
-                        # recursing with asyncio.run.
-                        try:
-                            loop = asyncio.get_running_loop()
-                        except RuntimeError:
-                            loop = None
-                        if loop is not None:
-                            loop.create_task(
-                                sync.sync_after_change(store=store))
-                        else:
-                            raise
-                def _calendar_ids():
-                    stored = token.get('calendar_id')
-                    if stored:
-                        return [stored]
-                    return _sync_calendar_ids(
-                        client, calendar_metadata=calendar_metadata)
-
-                poll_calendars(
+                token = _google_token()
+                google_poller.poll_once(
                     token_loader=lambda: token,
-                    calendar_ids=_calendar_ids,
-                    sync_runner=_sync,
+                    sync_runner=lambda _: asyncio.run(_run_pull(token)),
                 )
-        except Exception as exc:
-            print(f"[mech_calendar] poller: {exc}")
+        except Exception:
+            print('[mech_calendar] could not start background Google Calendar sync')
         _poll_stop.wait(google_poller.POLL_INTERVAL_SECONDS)
 
 

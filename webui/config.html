@@ -10,19 +10,16 @@
       redirectUrl: '',
       authCode: '',
       calendars: [],
-      calendarId: '',
+      importCalendarId: '',
+      writeCalendarId: '',
       status: 'UNKNOWN',
       busy: false,
       credsAuto: false,
+      lastSync: { outcome: 'idle', last_attempt: null, per_calendar: {}, error: '' },
       async post(url, body) {
         const tokenResp = await fetch('/api/csrf_token', { cache: 'no-store' });
         const tokenData = await tokenResp.json();
-        const resp = await fetch(url, {
-          method: 'POST',
-          cache: 'no-store',
-          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': tokenData.token || '' },
-          body: JSON.stringify(body)
-        });
+        const resp = await fetch(url, {\n          method: 'POST',\n          cache: 'no-store',\n          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': tokenData.token || '' },\n          body: JSON.stringify(body)\n        });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok || data.ok === false) throw new Error(data.error || ('HTTP ' + resp.status));
         return data;
@@ -36,8 +33,12 @@
       async refresh() {
         try {
           const d = await this.api('status');
-          this.status = (d.connected ? 'CONNECTED' : 'DISCONNECTED') + (d.last_error ? ' | ERROR: ' + d.last_error : ''); if (d.last_error && d.last_error.indexOf('reconnect required') === 0) { window.gcalToast.error('Google token expired or invalid. Click Connect to re-authorize.', 'Google Calendar'); }
+          this.status = (d.connected ? 'CONNECTED' : 'DISCONNECTED') + (d.last_error ? ' | ERROR: ' + d.last_error : '');
+          if (d.last_error && d.last_error.indexOf('reconnect required') === 0) {
+            window.gcalToast.error('Google token expired or invalid. Click Connect to re-authorize.', 'Google Calendar');
+          }
           this.credsAuto = !!d.credentials_available;
+          this.lastSync = d.last_sync || { outcome: 'idle', last_attempt: null, per_calendar: {}, error: '' };
           if (d.connected) {
             await this.loadCalendars();
           } else {
@@ -53,19 +54,32 @@
           const d = await this.api('list_calendars');
           this.calendars = d.calendars || [];
           const primary = this.calendars.find(c => c.primary);
-          if (!this.calendarId && primary) this.calendarId = primary.id;
+          if (!this.importCalendarId && primary) this.importCalendarId = primary.id;
+          if (!this.writeCalendarId && primary) this.writeCalendarId = primary.id;
         } catch (e) {
           this.calendars = [];
         }
       },
-      async setCalendar() {
-        if (!this.calendarId) return;
+      async setImportCalendar() {
+        if (!this.importCalendarId) return;
         this.busy = true;
         try {
-          await this.api('set_calendar', { calendar_id: this.calendarId });
-          window.gcalToast.success('Calendar selected', 'Google Calendar');
+          await this.api('set_import_calendar', { calendar_id: this.importCalendarId });
+          window.gcalToast.success('Import calendar selected', 'Google Calendar');
         } catch (e) {
-          window.gcalToast.error('Calendar select failed: ' + e.message, 'Google Calendar');
+          window.gcalToast.error('Import calendar select failed: ' + e.message, 'Google Calendar');
+        } finally {
+          this.busy = false;
+        }
+      },
+      async setWriteCalendar() {
+        if (!this.writeCalendarId) return;
+        this.busy = true;
+        try {
+          await this.api('set_write_calendar', { calendar_id: this.writeCalendarId });
+          window.gcalToast.success('Write calendar selected', 'Google Calendar');
+        } catch (e) {
+          window.gcalToast.error('Write calendar select failed: ' + e.message, 'Google Calendar');
         } finally {
           this.busy = false;
         }
@@ -74,11 +88,7 @@
         // Backend resolves credentials from secrets when fields are empty.
         this.busy = true;
         try {
-          const d = await this.api('connect', {
-            client_id: this.clientId,
-            client_secret: this.clientSecret,
-            scopes: ['https://www.googleapis.com/auth/calendar']
-          });
+          const d = await this.api('connect', {\n            client_id: this.clientId,\n            client_secret: this.clientSecret,\n            scopes: ['https://www.googleapis.com/auth/calendar']\n          });
           if (d.auth_url) window.open(d.auth_url, '_blank');
           window.gcalToast.success('Waiting for browser authorization on this machine', 'Google Calendar');
           setTimeout(() => this.refresh(), 1500);
@@ -92,10 +102,7 @@
          if (!this.redirectUrl && !this.authCode) return;
          this.busy = true;
          try {
-           const d = await this.api('callback', {
-             redirect_url: this.redirectUrl,
-             code: this.authCode
-           });
+           const d = await this.api('callback', {\n             redirect_url: this.redirectUrl,\n             code: this.authCode\n           });
            if (d.connected || d.ok) {
              window.gcalToast.success('Google Calendar connected', 'Google Calendar');
              this.redirectUrl = '';
@@ -109,12 +116,20 @@
          } finally {
            this.busy = false;
          }
-       },
+      },
       async syncNow() {
         this.busy = true;
         try {
           const d = await this.api('sync');
-          window.gcalToast.success('Sync complete', 'Google Calendar');
+          if (d.outcome === 'success') {
+            window.gcalToast.success('Sync complete', 'Google Calendar');
+          } else if (d.outcome === 'partial') {
+            window.gcalToast.error('Sync completed with errors for some calendars', 'Google Calendar');
+          } else if (d.outcome === 'reconnect_required') {
+            window.gcalToast.error('Reconnect required: token expired or invalid', 'Google Calendar');
+          } else {
+            window.gcalToast.error('Sync failed: ' + (d.error || 'unknown error'), 'Google Calendar');
+          }
           await this.refresh();
         } catch (e) {
           window.gcalToast.error('Sync failed: ' + e.message, 'Google Calendar');
@@ -155,13 +170,28 @@
       <label>Authorization code (optional)</label>
       <input type='text' x-model='authCode' autocomplete='off' placeholder='Paste the code if the redirect URL is unavailable'>
       <button type='button' class='btn' :disabled='busy || (!redirectUrl && !authCode)' @click='finishCallback()'>Finish</button>
-      <label>Calendar</label>
-      <select x-model='calendarId' @change='setCalendar()' :disabled='busy || calendars.length === 0'>
-        <option value=''>Choose a calendar</option>
+      <label>Calendar to import from</label>
+      <select x-model='importCalendarId' @change='setImportCalendar()' :disabled='busy || calendars.length === 0'>
+        <option value=''>Choose an import calendar</option>
+        <template x-for='c in calendars' :key='c.id'><option :value='c.id' x-text='c.summary'></option></template>
+      </select>
+      <label>Calendar to export to (optional)</label>
+      <select x-model='writeCalendarId' @change='setWriteCalendar()' :disabled='busy || calendars.length === 0'>
+        <option value=''>None (local events only)</option>
         <template x-for='c in calendars' :key='c.id'><option :value='c.id' x-text='c.summary'></option></template>
       </select>
       <button type='button' class='btn primary' :disabled='busy' @click='syncNow()'>Sync now</button>
       <button type='button' class='btn' :disabled='busy' @click='disconnect()'>Disconnect</button>
+      <template x-if='lastSync.outcome !== "idle"'>
+        <div class='sync-history'>
+          <p>Last sync: <span x-text='lastSync.outcome'></span></p>
+          <p x-if='lastSync.last_attempt'>Attempted: <span x-text='lastSync.last_attempt'></span></p>
+          <template x-if='lastSync.error'><p style='color:var(--text-error);'>Error: <span x-text='lastSync.error'></span></p></template>
+          <template x-for='(counts, calId) in lastSync.per_calendar' :key='calId'>
+            <p>Calendar <span x-text='calId'></span>: imported <span x-text='counts.imported || 0'></span>, updated <span x-text='counts.updated || 0'></span>, removed <span x-text='counts.removed || 0'></span><template x-if='counts.error_count'> with <span x-text='counts.error_count'></span> error(s)</template></p>
+          </template>
+        </div>
+      </template>
     </div>
   </div>
 </body>

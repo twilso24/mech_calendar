@@ -7,9 +7,12 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 
 TOKEN_FILENAME = 'google_calendar_token.json'
 _SECRET_KEYS = ('refresh_token', 'access_token', 'client_secret', 'id_token')
+_TOKEN_LOCK = threading.RLock()
+_CREDENTIAL_KEYS = (*_SECRET_KEYS, 'client_id', 'token_uri')
 
 
 def default_token_path() -> str:
@@ -20,15 +23,16 @@ def default_token_path() -> str:
 
 def save_token(token: dict, path: str | None = None) -> str:
     """Write the token dict atomically with mode 0600."""
-    path = path or default_token_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + '.tmp'
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'w', encoding='utf-8') as f:
-        json.dump(token, f)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
-    return path
+    with _TOKEN_LOCK:
+        path = path or default_token_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + '.tmp'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(token, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        return path
 
 
 def load_token(path: str | None = None) -> dict | None:
@@ -44,11 +48,25 @@ def load_token(path: str | None = None) -> dict | None:
 
 def clear_token(path: str | None = None) -> None:
     """Remove the stored token. Safe when the file is absent."""
-    path = path or default_token_path()
-    try:
-        os.remove(path)
-    except FileNotFoundError:
-        pass
+    with _TOKEN_LOCK:
+        path = path or default_token_path()
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+
+def clear_token_if_current(expected: dict, path: str | None = None) -> bool:
+    """Clear failed credentials only if they still match the stored record."""
+    with _TOKEN_LOCK:
+        path = path or default_token_path()
+        current = load_token(path)
+        if not current or not expected.get('refresh_token') or any(
+            current.get(key) != expected.get(key) for key in _CREDENTIAL_KEYS
+        ):
+            return False
+        clear_token(path)
+        return True
 
 
 def public_status(token: dict | None) -> dict:

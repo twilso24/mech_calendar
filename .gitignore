@@ -8,3 +8,6 @@ __pycache__/
 .toggle-1
 config.json
 *.tmp
+
+# internal planning and review documentation
+/docs

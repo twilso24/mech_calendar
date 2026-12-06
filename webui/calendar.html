@@ -439,7 +439,10 @@
             border-left: 2px solid var(--border-color);
             display: flex;
             flex-direction: column;
-            overflow: hidden;
+            min-height: 0;
+            overflow-x: hidden;
+            overflow-y: auto;
+            overscroll-behavior: contain;
         }
 
         .calendar-registry {
@@ -511,7 +514,7 @@
         }
 
         .event-list {
-            flex-grow: 1;
+            flex: 0 0 auto;
             overflow-y: auto;
             margin-bottom: 15px;
             padding-right: 5px;
@@ -1006,6 +1009,12 @@
                 height: 75vh;
                 height: 75dvh;
                 max-height: 620px;
+                max-width: min(100%, 480px);
+                margin: 0 auto;
+                min-height: 0;
+                overflow-x: hidden;
+                overflow-y: auto;
+                -webkit-overflow-scrolling: touch;
                 overscroll-behavior: contain;
                 border-left: none;
                 border-top: 2px solid var(--accent-color);
